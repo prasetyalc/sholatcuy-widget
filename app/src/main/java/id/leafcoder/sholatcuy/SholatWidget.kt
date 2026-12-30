@@ -8,6 +8,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.icu.util.IslamicCalendar
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationManager
+import kotlin.concurrent.thread
 import android.os.Build
 import android.os.SystemClock
 import android.widget.RemoteViews
@@ -15,10 +19,42 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.*
 
-// Ubah tiga nilai ini untuk kota lain
-const val LAT = -6.178
-const val LON = 106.630
-const val TZ = 7
+// Lokasi default Tangerang, diganti otomatis oleh lokasi HP
+var LAT = -6.178
+var LON = 106.630
+var TZ = 7.0
+
+// Ambil lokasi terakhir HP (jika diizinkan), simpan, lalu kembalikan nama daerahnya
+fun loadLocation(context: Context): String {
+    val prefs = context.getSharedPreferences("lokasi", Context.MODE_PRIVATE)
+    try {
+        val manager = context.getSystemService(LocationManager::class.java)
+        manager.getProviders(true).mapNotNull { manager.getLastKnownLocation(it) }
+            .maxByOrNull { it.time }?.let { save(context, it) }
+    } catch (_: SecurityException) { }
+    LAT = prefs.getFloat("lat", -6.178f).toDouble()
+    LON = prefs.getFloat("lon", 106.630f).toDouble()
+    val key = "%.2f,%.2f".format(Locale.US, LAT, LON)
+    if (prefs.contains("lat") && prefs.getString("key", "") != key) {
+        try {
+            @Suppress("DEPRECATION")
+            val a = Geocoder(context, Locale("id", "ID")).getFromLocation(LAT, LON, 1)?.firstOrNull()
+            val name = listOfNotNull(a?.subLocality, a?.locality ?: a?.subAdminArea).joinToString(", ")
+            if (name.isNotEmpty()) prefs.edit().putString("name", name).putString("key", key).apply()
+        } catch (_: Exception) { }
+    }
+    return when {
+        !prefs.contains("lat") -> "Tangerang"
+        prefs.getString("key", "") == key -> prefs.getString("name", "") ?: ""
+        else -> "Lokasi saya ($key)"
+    }
+}
+
+fun save(context: Context, location: Location) {
+    context.getSharedPreferences("lokasi", Context.MODE_PRIVATE).edit()
+        .putFloat("lat", location.latitude.toFloat())
+        .putFloat("lon", location.longitude.toFloat()).apply()
+}
 
 private fun s(a: Double) = sin(Math.toRadians(a))
 private fun c(a: Double) = cos(Math.toRadians(a))
@@ -47,19 +83,21 @@ fun times(day: Calendar): IntArray {
 
 class SholatWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action != AppWidgetManager.ACTION_APPWIDGET_UPDATE ||
-            !intent.hasExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS)) refresh(context)
+        val result = goAsync()
+        thread {
+            try { refresh(context.applicationContext) } finally { result.finish() }
+        }
     }
-
-    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) = refresh(context)
 
     private fun refresh(context: Context) {
         val manager = AppWidgetManager.getInstance(context)
         val ids = manager.getAppWidgetIds(ComponentName(context, SholatWidget::class.java))
         if (ids.isEmpty()) return
 
-        val zone = TimeZone.getTimeZone("GMT+07:00")
+        val place = loadLocation(context)
+        val zone = TimeZone.getDefault()
+        TZ = zone.getOffset(System.currentTimeMillis()) / 3600000.0
+        val label = when (TZ) { 7.0 -> "WIB"; 8.0 -> "WITA"; 9.0 -> "WIT"; else -> "" }
         val now = Calendar.getInstance(zone)
         val midnight = (now.clone() as Calendar).apply {
             set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
@@ -86,21 +124,21 @@ class SholatWidget : AppWidgetProvider() {
             else -> R.drawable.bg_malam
         }
 
-        val masehi = SimpleDateFormat("EEEE, d MMMM yyyy", Locale("id", "ID")).apply { timeZone = zone }
-        val hijri = IslamicCalendar(android.icu.util.TimeZone.getTimeZone("GMT+07:00"))
+        val masehi = SimpleDateFormat("EEE, d MMM yyyy", Locale("id", "ID")).apply { timeZone = zone }
+        val hijri = IslamicCalendar(android.icu.util.TimeZone.getTimeZone(zone.id))
         hijri.calculationType = IslamicCalendar.CalculationType.ISLAMIC_UMALQURA
         hijri.timeInMillis = now.timeInMillis
         val bulan = "Muharram,Safar,Rabiulawal,Rabiulakhir,Jumadilawal,Jumadilakhir,Rajab,Syakban,Ramadan,Syawal,Zulkaidah,Zulhijah".split(",")
 
         val views = RemoteViews(context.packageName, R.layout.widget)
         views.setInt(R.id.root, "setBackgroundResource", background)
-        views.setTextViewText(R.id.title, "⏳ Menuju ${names[i]} (${clock.format(Date(target))} WIB)")
+        views.setTextViewText(R.id.title, "⏳ Menuju ${names[i]} (${clock.format(Date(target))} $label)")
         views.setChronometerCountDown(R.id.count, true)
         views.setChronometer(R.id.count,
             SystemClock.elapsedRealtime() + target - System.currentTimeMillis(), null, true)
-        views.setTextViewText(R.id.date, "${masehi.format(now.time)}\n" +
+        views.setTextViewText(R.id.date, "${masehi.format(now.time)} · " +
             "${hijri.get(android.icu.util.Calendar.DAY_OF_MONTH)} ${bulan[hijri.get(android.icu.util.Calendar.MONTH)]} " +
-            "${hijri.get(android.icu.util.Calendar.YEAR)} H (perkiraan)")
+            "${hijri.get(android.icu.util.Calendar.YEAR)} H\n📍 $place")
         views.setOnClickPendingIntent(R.id.root, PendingIntent.getActivity(context, 0,
             Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
         manager.updateAppWidget(ids, views)
